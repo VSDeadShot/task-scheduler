@@ -18,6 +18,9 @@ A from-scratch C++ thread pool / task scheduler library, built to demonstrate re
 - No distributed/multi-process scheduling — single-process only
 - No immediate/cancel-pending shutdown mode in v1 — `std::stop_token` already gives a natural hook for this later, but graceful drain is the only shutdown path built and tested in v1
 
+## Known limits
+- `ThreadPoolShutdown.DrainTimeSubmissionsRacingStopAllRun` catches one fault only by chance, not by construction: a worker that stops counting as one of its pool's own before it has left its loop. How often a run hits that window depends on the machine (measured on 8 cores). With stealing off, the window exists only between an outside `submit()`'s reservation and its push, and the pool has no hook there to hold it open
+
 ## Locked stack
 - **Language standard:** C++20 — `std::jthread` for automatic join-on-destruction and built-in `std::stop_token` support, used for both thread lifecycle and cooperative shutdown signaling
 - **Build system:** CMake

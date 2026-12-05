@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <future>
 #include <latch>
@@ -685,6 +686,282 @@ TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
         << "too few rounds in which both stop() callers were inside stop() at once";
     EXPECT_GE(cross_checked_rounds, kCrossCheckedMin)
         << "too few rounds in which a submit() began after another submitter had been turned away";
+}
+
+// One round of the test below; on the heap for the same reason as
+// SubmitRaceRound.
+struct DrainSubmitRound {
+    // One outside submission and the child its task submits. Slots are kept in
+    // a std::deque, which never moves an element once it is there, so each
+    // task holds a pointer to its own.
+    struct Slot {
+        bool accepted = false;     // written by the submitter
+        std::future<void> result;  // the outside task's; written by the submitter
+        std::atomic<int> runs{0};  // times the outside task ran
+        // Written by the outside task, on its worker, when it submits its child.
+        bool child_accepted = false;
+        bool child_rejected = false;
+        bool child_other_exception = false;
+        std::future<void> child_result;
+        std::atomic<int> child_runs{0};
+    };
+
+    std::atomic<int> accepted{0};               // outside submit() calls that returned a future
+    std::atomic<int> children_accepted{0};      // child submit() calls that returned a future
+    std::atomic<int> ran{0};                    // tasks that ran, outside and child
+    std::atomic<int> ran_after_stop{0};         // tasks that began after stop() had returned
+    std::atomic<bool> outside_rejected{false};  // the submitter has been turned away
+    std::atomic<bool> drain_child{false};       // a child was accepted after that
+    std::atomic<bool> stop_over{false};
+    // When stop() actually began, as in SubmitRaceRound.
+    std::atomic<std::chrono::steady_clock::rep> stop_entered_at{0};
+    std::atomic<bool> stop_entered{false};
+
+    // Written by the submitter only (each task reaches its own slot by
+    // pointer); read once it has been joined.
+    std::deque<Slot> slots;
+    bool rejected = false;
+    std::error_code rejected_with;
+    bool other_exception = false;
+    bool accepted_after_stop = false;
+    bool gave_up = false;
+    bool accepted_after_stop_entered = false;
+    std::chrono::steady_clock::duration latest_accept_after_entered{0};
+};
+
+// A task that runs during the drain, after outside submissions have begun to
+// be turned away, may still submit more work: a submit() from one of the
+// pool's own workers is always accepted, and what it submits runs before
+// stop() returns, like everything else accepted.
+//
+// Each round, a fresh 4-worker pool and one outside thread submitting as fast
+// as it can until it is turned away, as in OutsideSubmitRacingStopIsRunOrRejected:
+// the same stagger before stop(), the same give-up kGiveUpAfter after stop()
+// began, the same end at the first round that fails a check. Each outside task
+// submits one child from its worker. No child may be turned away, and every
+// task accepted, outside or child, runs exactly once, and before stop()
+// returns.
+//
+// Two guards, each counted in rounds: entered_overlap_rounds, a submit()
+// accepted after stop() began (at least 10%), and drain_child_rounds, a child
+// accepted after the outside submitter had been turned away (at least 50%), so
+// workers really did submit while the pool was draining.
+//
+// Known limit: the fault where a worker stops counting as one of its pool's own
+// before it has left its loop is caught here by chance, not by construction. Its
+// submissions are then turned away only if it submits in that window, which
+// opens while its own deque is empty but work is still counted as queued, and
+// how often a run hits that window depends on the machine (measured on 8
+// cores). With stealing off, that window exists only between an outside
+// submit()'s reservation and its push, and the pool has no hook there to hold
+// it open.
+TEST_P(ThreadPoolShutdown, DrainTimeSubmissionsRacingStopAllRun) {
+    constexpr int kRounds = 800;
+    constexpr int kWorkers = 4;
+    constexpr std::array<int, 4> kStagger{1, 4, 16, 64};
+    constexpr int kMaxAttempts = 100'000;
+    constexpr auto kStaggerBound = std::chrono::seconds(2);
+    constexpr auto kStopBound = std::chrono::seconds(10);
+
+    int rounds_run = 0;
+    int entered_overlap_rounds = 0;
+    int drain_child_rounds = 0;
+    std::chrono::steady_clock::duration max_accept_after_entered{0};
+    long long accepted_total = 0;
+    long long children_accepted_total = 0;
+    int bad_round = -1;
+    std::string bad_checks;
+    int bad_stranded = 0;
+
+    for (int round = 0; round < kRounds; ++round) {
+        auto pool = std::make_unique<tsched::ThreadPool>(kWorkers, tsched::ThreadPool::Hooks{},
+                                                         tsched::PoolOptions{.stealing = GetParam()});
+        auto state = std::make_shared<DrainSubmitRound>();
+
+        std::jthread submitter{[target = pool.get(), state] {
+            for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+                const bool after_stop = state->stop_over.load();
+                DrainSubmitRound::Slot* slot = &state->slots.emplace_back();
+                try {
+                    slot->result = target->submit([target, state, slot] {
+                        if (state->stop_over.load()) {
+                            state->ran_after_stop.fetch_add(1);
+                        }
+                        slot->runs.fetch_add(1);
+                        state->ran.fetch_add(1);
+                        try {
+                            slot->child_result = target->submit([state, slot] {
+                                if (state->stop_over.load()) {
+                                    state->ran_after_stop.fetch_add(1);
+                                }
+                                slot->child_runs.fetch_add(1);
+                                state->ran.fetch_add(1);
+                            });
+                            slot->child_accepted = true;
+                            state->children_accepted.fetch_add(1);
+                            if (state->outside_rejected.load()) {
+                                state->drain_child.store(true);
+                            }
+                        } catch (const std::system_error&) {
+                            slot->child_rejected = true;
+                        } catch (...) {
+                            slot->child_other_exception = true;
+                        }
+                    });
+                } catch (const std::system_error& error) {
+                    state->rejected = true;
+                    state->rejected_with = error.code();
+                    state->outside_rejected.store(true);
+                    return;
+                } catch (...) {
+                    state->other_exception = true;
+                    return;
+                }
+                slot->accepted = true;
+                state->accepted.fetch_add(1);
+                if (state->stop_entered.load()) {
+                    const auto entered = std::chrono::steady_clock::time_point{
+                        std::chrono::steady_clock::duration{state->stop_entered_at.load()}};
+                    const auto delay = std::chrono::steady_clock::now() - entered;
+                    state->accepted_after_stop_entered = true;
+                    state->latest_accept_after_entered = std::max(state->latest_accept_after_entered, delay);
+                    if (delay >= kGiveUpAfter) {
+                        state->gave_up = true;
+                        return;
+                    }
+                }
+                if (after_stop) {
+                    state->accepted_after_stop = true;
+                    return;
+                }
+            }
+        }};
+
+        bool stagger_timeout = false;
+        const int stagger = kStagger[static_cast<std::size_t>(round) % kStagger.size()];
+        const auto stagger_deadline = std::chrono::steady_clock::now() + kStaggerBound;
+        while (state->accepted.load() < stagger) {
+            if (std::chrono::steady_clock::now() > stagger_deadline) {
+                stagger_timeout = true;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        const bool returned = stop_within(pool, kStopBound, [state] {
+            state->stop_entered_at.store(std::chrono::steady_clock::now().time_since_epoch().count());
+            state->stop_entered.store(true);
+        });
+        state->stop_over.store(true);
+        submitter.join();
+        if (!returned) {
+            bad_round = round;
+            bad_checks = " stop_hung";
+            break;
+        }
+        ++rounds_run;
+
+        // stop() has returned, so every accepted task, child or not, has run.
+        const auto stranded_result = [](std::future<void>& result) {
+            if (!result.valid() || result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                return true;
+            }
+            try {
+                result.get();
+            } catch (const std::future_error&) {
+                return true;
+            }
+            return false;
+        };
+        int stranded = 0;
+        bool not_exactly_once = false;
+        bool child_rejected = false;
+        bool child_other_exception = false;
+        for (DrainSubmitRound::Slot& slot : state->slots) {
+            if (!slot.accepted) {
+                not_exactly_once = not_exactly_once || slot.runs.load() != 0;
+                continue;
+            }
+            if (stranded_result(slot.result)) {
+                ++stranded;
+            }
+            not_exactly_once = not_exactly_once || slot.runs.load() != 1;
+            child_rejected = child_rejected || slot.child_rejected;
+            child_other_exception = child_other_exception || slot.child_other_exception;
+            if (slot.child_accepted) {
+                if (stranded_result(slot.child_result)) {
+                    ++stranded;
+                }
+                not_exactly_once = not_exactly_once || slot.child_runs.load() != 1;
+            } else {
+                not_exactly_once = not_exactly_once || slot.child_runs.load() != 0;
+            }
+        }
+        accepted_total += state->accepted.load();
+        children_accepted_total += state->children_accepted.load();
+        max_accept_after_entered = std::max(max_accept_after_entered, state->latest_accept_after_entered);
+        if (state->accepted_after_stop_entered) {
+            ++entered_overlap_rounds;
+        }
+        if (state->drain_child.load()) {
+            ++drain_child_rounds;
+        }
+
+        std::string failed;
+        if (stranded > 0) {
+            failed += " stranded";
+        }
+        if (state->ran.load() != state->accepted.load() + state->children_accepted.load()) {
+            failed += " miscounted";
+        }
+        if (not_exactly_once) {
+            failed += " not_exactly_once";
+        }
+        if (child_rejected) {
+            failed += " child_rejected";
+        }
+        if (state->ran_after_stop.load() != 0) {
+            failed += " ran_after_stop";
+        }
+        if (state->other_exception || child_other_exception ||
+            (state->rejected && state->rejected_with != std::make_error_code(std::errc::operation_canceled))) {
+            failed += " bad_code";
+        }
+        if (!state->rejected || state->accepted_after_stop || state->gave_up) {
+            failed += " never_rejected";
+        }
+        if (stagger_timeout) {
+            failed += " stagger_timeout";
+        }
+        if (!failed.empty()) {
+            bad_round = round;
+            bad_checks = failed;
+            bad_stranded = stranded;
+            break;
+        }
+    }  // each round's pool is destroyed here, after its checks
+
+    RecordProperty("rounds_run", rounds_run);
+    RecordProperty("entered_overlap_rounds", entered_overlap_rounds);
+    RecordProperty("drain_child_rounds", drain_child_rounds);
+    RecordProperty("max_accept_after_stop_entered_us",
+                   static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(max_accept_after_entered).count()));
+    RecordProperty("accepted_total", static_cast<int>(accepted_total));
+    RecordProperty("children_accepted_total", static_cast<int>(children_accepted_total));
+    RecordProperty("bad_round", bad_round);
+    RecordProperty("bad_stranded", bad_stranded);
+
+    // As in OutsideSubmitRacingStopIsRunOrRejected (with stranded and
+    // miscounted counting children too), plus:
+    // not_exactly_once: an accepted task, outside or child, ran other than
+    //   once, or a rejected one ran at all.
+    // child_rejected: a worker's submit() during the drain was turned away.
+    // ran_after_stop: a task began after stop() had returned.
+    ASSERT_EQ(bad_round, -1) << "round " << bad_round << " of " << kRounds << " failed:" << bad_checks
+                             << " (stranded tasks: " << bad_stranded << "); the rounds after it were skipped";
+    EXPECT_GE(entered_overlap_rounds, kRounds / 10)
+        << "too few rounds in which a submit() was accepted after stop() began: the race wasn't exercised";
+    EXPECT_GE(drain_child_rounds, kRounds / 2)
+        << "too few rounds in which a child was accepted after the outside submitter had been turned away";
 }
 
 }  // namespace

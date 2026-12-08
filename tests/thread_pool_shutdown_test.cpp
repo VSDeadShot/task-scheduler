@@ -373,6 +373,7 @@ struct ManySubmitRound {
         bool other_exception = false;
         bool accepted_after_rejection = false;  // its own next submit() after its rejection was accepted
         bool began_after_others_rejection = false;     // a submit() begun after another submitter's rejection
+        bool loop_began_after_others_rejection = false;  // the same, but only for a submit() inside the loop, not the probe
         bool accepted_after_others_rejection = false;  // ... and that submit() was accepted
         bool probe_skipped = false;  // rejected, but the others weren't all done within kProbeWaitBound
         bool accepted_after_stop = false;
@@ -408,10 +409,13 @@ struct ManySubmitRound {
 // 10%); stopper_overlap_rounds, both stop() callers inside stop() at the same
 // time (at least 50%); cross_checked_rounds, a submit() begun after another
 // submitter had been turned away (at least kCrossCheckedMin).
+// natural_cross_checked_rounds counts, without a guard, the rounds in which a
+// submit() inside the loop, not the probe, began after another submitter had
+// been turned away: the race the probe makes up for.
 TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
     constexpr int kRounds = 200;
     // With the cross probe, every round of every run measured was cross-checked
-    // (200 of 200, both builds, both modes). Without it, the most seen was 150.
+    // (200 of 200, both builds, both modes). Without it, the most seen was 158.
     // Set between the two, so a probe that stops running fails this guard.
     constexpr int kCrossCheckedMin = kRounds * 7 / 8;
     constexpr int kWorkers = 4;
@@ -424,6 +428,7 @@ TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
     int entered_overlap_rounds = 0;
     int stopper_overlap_rounds = 0;
     int cross_checked_rounds = 0;
+    int natural_cross_checked_rounds = 0;
     int probe_skipped_rounds = 0;
     std::chrono::steady_clock::duration max_accept_after_entered{0};
     long long accepted_total = 0;
@@ -460,6 +465,7 @@ TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
                         const bool others_rejected = state->rejections.load() > 0;
                         if (others_rejected) {
                             me.began_after_others_rejection = true;
+                            me.loop_began_after_others_rejection = true;
                         }
                         try {
                             me.results.push_back(submit_one());
@@ -582,6 +588,7 @@ TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
         bool cross_unstuck = false;
         bool accepted_after_entered = false;
         bool cross_checked = false;
+        bool natural_cross_checked = false;
         bool probe_skipped = false;
         for (ManySubmitRound::Submitter& me : state->submitters) {
             for (std::future<void>& result : me.results) {
@@ -602,6 +609,7 @@ TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
             cross_unstuck = cross_unstuck || me.accepted_after_others_rejection;
             accepted_after_entered = accepted_after_entered || me.accepted_after_stop_entered;
             cross_checked = cross_checked || me.began_after_others_rejection;
+            natural_cross_checked = natural_cross_checked || me.loop_began_after_others_rejection;
             probe_skipped = probe_skipped || me.probe_skipped;
             max_accept_after_entered = std::max(max_accept_after_entered, me.latest_accept_after_entered);
         }
@@ -618,6 +626,9 @@ TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
         }
         if (cross_checked) {
             ++cross_checked_rounds;
+        }
+        if (natural_cross_checked) {
+            ++natural_cross_checked_rounds;
         }
         if (probe_skipped) {
             ++probe_skipped_rounds;
@@ -666,6 +677,7 @@ TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
     RecordProperty("entered_overlap_rounds", entered_overlap_rounds);
     RecordProperty("stopper_overlap_rounds", stopper_overlap_rounds);
     RecordProperty("cross_checked_rounds", cross_checked_rounds);
+    RecordProperty("natural_cross_checked_rounds", natural_cross_checked_rounds);
     RecordProperty("probe_skipped_rounds", probe_skipped_rounds);
     RecordProperty("max_accept_after_stop_entered_us",
                    static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(max_accept_after_entered).count()));

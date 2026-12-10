@@ -51,6 +51,7 @@ struct SubmitRaceRound {
     bool accepted_after_rejection = false;  // the submit() right after a rejection was accepted
     bool accepted_after_stop = false;       // a submit() begun after stop() returned was accepted
     bool gave_up = false;                   // still being accepted kGiveUpAfter after stop() began
+    bool attempts_exhausted = false;        // ran out of kMaxAttempts before stop() was entered
     int accepted_after_stop_called = 0;     // accepted submit()s that returned after stop_called was set
     int accepted_after_stop_entered = 0;    // accepted submit()s that returned after stop() began
     std::chrono::steady_clock::duration latest_accept_after_entered{0};  // the longest such delay
@@ -168,6 +169,11 @@ TEST_P(ThreadPoolShutdown, OutsideSubmitRacingStopIsRunOrRejected) {
                     return;
                 }
             }
+            // Every other way out returns: the loop ran out first. Before stop()
+            // was entered, that is the stopper starved on a busy machine, not a
+            // pool bug: attempts_exhausted. After, the pool kept accepting once
+            // stop() had begun, a pool bug: left as never_rejected.
+            state->attempts_exhausted = !state->stop_entered.load();
         }};
 
         bool stagger_timeout = false;
@@ -230,7 +236,13 @@ TEST_P(ThreadPoolShutdown, OutsideSubmitRacingStopIsRunOrRejected) {
             (state->rejected && state->rejected_with != std::make_error_code(std::errc::operation_canceled))) {
             failed += " bad_code";
         }
-        if (!state->rejected || state->accepted_after_stop || state->gave_up) {
+        // A submitter that ran out of attempts before stop() was entered was
+        // never turned away, but that says nothing about the pool, so it is
+        // reported apart and never as never_rejected. One that ran out after
+        // stop() was entered falls through to never_rejected.
+        if (state->attempts_exhausted) {
+            failed += " attempts_exhausted";
+        } else if (!state->rejected || state->accepted_after_stop || state->gave_up) {
             failed += " never_rejected";
         }
         if (state->accepted_after_rejection) {
@@ -260,7 +272,12 @@ TEST_P(ThreadPoolShutdown, OutsideSubmitRacingStopIsRunOrRejected) {
     // stranded: accepted tasks not run, or dropped, by the time stop() returned.
     // miscounted: the tasks that ran didn't match the submissions accepted.
     // bad_code: turned away with something other than operation_canceled.
-    // never_rejected: never turned away, or accepted after stop() returned.
+    // never_rejected: never turned away, or accepted after stop() returned. This
+    //   includes running out of kMaxAttempts after stop() was entered: the pool
+    //   kept accepting once stop() had begun, a pool bug.
+    // attempts_exhausted: ran out of kMaxAttempts before stop() was entered: the
+    //   stopper thread was starved on a busy machine, not a pool bug. Reported
+    //   instead of never_rejected.
     // unstuck: accepted right after a rejection.
     ASSERT_EQ(bad_round, -1) << "round " << bad_round << " of " << kRounds << " failed:" << bad_checks
                              << " (stranded tasks: " << bad_stranded << "); the rounds after it were skipped";
@@ -378,6 +395,7 @@ struct ManySubmitRound {
         bool probe_skipped = false;  // rejected, but the others weren't all done within kProbeWaitBound
         bool accepted_after_stop = false;
         bool gave_up = false;
+        bool attempts_exhausted = false;  // ran out of kMaxAttempts before stop() was entered
         bool accepted_after_stop_entered = false;
         std::chrono::steady_clock::duration latest_accept_after_entered{0};
     };
@@ -505,6 +523,11 @@ TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
                             return;
                         }
                     }
+                    // Every other way out returns: the loop ran out first.
+                    // Only before stop() was entered is that attempts_exhausted;
+                    // after, it is never_rejected (see
+                    // OutsideSubmitRacingStopIsRunOrRejected).
+                    me.attempts_exhausted = !state->stop_entered.load();
                 }();
                 state->done.fetch_add(1);
                 if (!me.rejected) {
@@ -584,6 +607,7 @@ TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
         int stranded = 0;
         bool bad_code = false;
         bool never_rejected = false;
+        bool attempts_exhausted = false;
         bool unstuck = false;
         bool cross_unstuck = false;
         bool accepted_after_entered = false;
@@ -604,7 +628,12 @@ TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
             }
             bad_code = bad_code || me.other_exception ||
                        (me.rejected && me.rejected_with != std::make_error_code(std::errc::operation_canceled));
-            never_rejected = never_rejected || !me.rejected || me.accepted_after_stop || me.gave_up;
+            // As in the test above, a submitter that ran out of attempts before
+            // stop() was entered is reported apart and never as never_rejected;
+            // one that ran out after it counts as never_rejected.
+            attempts_exhausted = attempts_exhausted || me.attempts_exhausted;
+            never_rejected = never_rejected ||
+                             (!me.attempts_exhausted && (!me.rejected || me.accepted_after_stop || me.gave_up));
             unstuck = unstuck || me.accepted_after_rejection;
             cross_unstuck = cross_unstuck || me.accepted_after_others_rejection;
             accepted_after_entered = accepted_after_entered || me.accepted_after_stop_entered;
@@ -649,6 +678,9 @@ TEST_P(ThreadPoolShutdown, ManySubmittersRacingTwoStopsAreEachRunOrRejected) {
         }
         if (never_rejected) {
             failed += " never_rejected";
+        }
+        if (attempts_exhausted) {
+            failed += " attempts_exhausted";
         }
         if (unstuck) {
             failed += " unstuck";
@@ -737,6 +769,7 @@ struct DrainSubmitRound {
     bool other_exception = false;
     bool accepted_after_stop = false;
     bool gave_up = false;
+    bool attempts_exhausted = false;  // ran out of kMaxAttempts before stop() was entered
     bool accepted_after_stop_entered = false;
     std::chrono::steady_clock::duration latest_accept_after_entered{0};
 };
@@ -847,6 +880,11 @@ TEST_P(ThreadPoolShutdown, DrainTimeSubmissionsRacingStopAllRun) {
                     return;
                 }
             }
+            // Every other way out returns: the loop ran out first. Before stop()
+            // was entered, that is the stopper starved on a busy machine, not a
+            // pool bug: attempts_exhausted. After, the pool kept accepting once
+            // stop() had begun, a pool bug: left as never_rejected.
+            state->attempts_exhausted = !state->stop_entered.load();
         }};
 
         bool stagger_timeout = false;
@@ -938,7 +976,12 @@ TEST_P(ThreadPoolShutdown, DrainTimeSubmissionsRacingStopAllRun) {
             (state->rejected && state->rejected_with != std::make_error_code(std::errc::operation_canceled))) {
             failed += " bad_code";
         }
-        if (!state->rejected || state->accepted_after_stop || state->gave_up) {
+        // As in OutsideSubmitRacingStopIsRunOrRejected: running out of attempts
+        // before stop() was entered is attempts_exhausted, never
+        // never_rejected; after it, never_rejected.
+        if (state->attempts_exhausted) {
+            failed += " attempts_exhausted";
+        } else if (!state->rejected || state->accepted_after_stop || state->gave_up) {
             failed += " never_rejected";
         }
         if (stagger_timeout) {

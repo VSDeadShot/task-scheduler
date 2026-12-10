@@ -39,7 +39,7 @@ A from-scratch C++ thread pool / task scheduler library, built to demonstrate re
 1. Core thread pool skeleton: fixed worker threads, each with its own work-stealing deque, start/stop lifecycle — no task submission yet, just prove threads launch and join cleanly — **Done** (signed off 2026-09-24)
 2. Thread-safe work-stealing queue (per-thread deque, steal-from-back), with unit tests specifically targeting race conditions and steal correctness (not just happy-path push/pop) — **Done** (signed off 2026-10-02)
 3. `submit()` returning `std::future`, wired to the queue and worker loop, including the steal path when a worker's own queue is empty, plus the basic graceful drain: `stop()` runs every queued task before joining and rejects new submissions from outside the pool — **Done** (signed off 2026-11-20)
-4. Graceful shutdown under stress via `stop_token` (drain mode only), with tests proving no task is silently dropped: many submitters racing `stop()`, tasks submitting work during the drain under load, and exactly-once across shutdown
+4. Graceful shutdown under stress via `stop_token` (drain mode only), with tests proving no task is silently dropped: many submitters racing `stop()`, tasks submitting work during the drain under load, and exactly-once across shutdown — **Done** (signed off 2026-12-10)
 5. Benchmark harness + the confirmed workload, single-threaded vs pooled vs pooled-with-stealing-under-uneven-load comparison
 6. Stress test: high task volume, verify no deadlocks/races via repeated runs (consider running under ThreadSanitizer)
    - Deferred from the Slice 4 code review (2026-12-10), all in test code:

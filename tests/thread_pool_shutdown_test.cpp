@@ -800,6 +800,17 @@ struct DrainSubmitRound {
 // cores). With stealing off, that window exists only between an outside
 // submit()'s reservation and its push, and the pool has no hook there to hold
 // it open.
+//
+// This is the only test that catches a worker's drain-time submit() turning
+// outside acceptance back on after stop() has begun to turn submitters away.
+// TasksSubmittedDuringDrainStillRun, FailedPushReleasesItsReservation,
+// FailedTaskConstructionReservesNothing,
+// EveryTaskRunsExactlyOnceUnderConcurrentSubmitters,
+// OutsideSubmitRacingStopIsRunOrRejected and
+// ManySubmittersRacingTwoStopsAreEachRunOrRejected all miss it. Any change to
+// the submitter loop below must re-run that fault. If this test then misses
+// it, give the loop OutsideSubmitRacingStopIsRunOrRejected's one more submit()
+// after the rejection.
 TEST_P(ThreadPoolShutdown, DrainTimeSubmissionsRacingStopAllRun) {
     constexpr int kRounds = 800;
     constexpr int kWorkers = 4;

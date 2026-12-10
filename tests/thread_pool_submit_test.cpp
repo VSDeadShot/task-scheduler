@@ -462,6 +462,14 @@ TEST(ThreadPoolSubmit, StopRunsATaskSubmittedJustBeforeIt) {
 // stop() runs every task still queued when it begins before it joins: here
 // twenty tasks waiting behind a blocked worker, plus any submission accepted
 // while the test was finding out that stop() had begun.
+//
+// The probe check (probes_ran == accepted_probes) only bites when a probe is
+// accepted, which in a ThreadSanitizer build almost never happens: there it
+// usually passes on zero probes. ThreadPoolShutdown's
+// OutsideSubmitRacingStopIsRunOrRejected covers the same case in every build
+// and stealing mode: its guard requires submissions accepted after stop()
+// began in at least 10% of rounds, and each of them must run before stop()
+// returns.
 TEST(ThreadPoolSubmit, StopRunsEveryQueuedTaskBeforeJoining) {
     constexpr int kQueued = 20;
     constexpr auto kStartBound = std::chrono::seconds(10);

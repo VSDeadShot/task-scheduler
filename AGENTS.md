@@ -6,7 +6,7 @@ Rules for the coding agent (Claude Code) working on this project.
 - Propose an approach before writing code. Wait for explicit approval before implementing.
 - Build one feature slice at a time (see SPEC.md's numbered slices). Do not start the next slice until the current one is confirmed working.
 - Never commit without the owner explicitly saying "confirmed working" (or equivalent) after reviewing the change.
-- If a design decision in the spec is marked as an open question, stop and ask rather than assuming an answer. (Note: testing framework, C++ standard, queue design, and shutdown semantics are now locked in SPEC.md — only the benchmark workload choice remains genuinely open.)
+- If a design decision in the spec is marked as an open question, stop and ask rather than assuming an answer. (Note: testing framework, C++ standard, queue design, shutdown semantics, and benchmark workloads are now locked in SPEC.md.)
 
 ## Code conventions
 - C++20, CMake build

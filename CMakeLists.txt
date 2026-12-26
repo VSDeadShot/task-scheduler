@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(TSCHED_BUILD_TESTS "Build the tsched test suite" ON)
+option(TSCHED_BUILD_BENCH "Build the tsched benchmarks (Release only, no sanitizer)" OFF)
 set(TSCHED_SANITIZER "" CACHE STRING "Sanitizer to build with: thread, address, or empty for none")
 set_property(CACHE TSCHED_SANITIZER PROPERTY STRINGS "" thread address)
 
@@ -34,4 +35,8 @@ target_link_libraries(tsched
 if(TSCHED_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(TSCHED_BUILD_BENCH)
+  add_subdirectory(bench)
 endif()

@@ -20,8 +20,11 @@
 // - With one worker, stealing on and off should behave the same (nobody to steal
 //   from, one thread to wake), so the gap between those two is noise. A gap
 //   between stealing on and off elsewhere counts as a finding only if it is
-//   larger than that one-worker gap and larger than the spread (slowest minus
-//   fastest repetition) of both configurations being compared.
+//   larger than that one-worker gap and larger than the spread of both
+//   configurations being compared. Spread means the interquartile range of the
+//   repetitions, so one slow repetition can't hide a finding. Report the minimum
+//   and maximum next to it, so that repetition stays visible. The console shows
+//   none of these; take them from the repetitions in the --benchmark_out file.
 
 #include "bench_support.hpp"
 

@@ -19,5 +19,5 @@ FetchContent_MakeAvailable(googlebenchmark)
 
 # Deliberately not registered with ctest: a benchmark is run by hand, on a quiet
 # machine. main.cpp replaces benchmark_main (see there for why).
-add_executable(tsched_bench main.cpp tiny_tasks_bench.cpp)
+add_executable(tsched_bench main.cpp tiny_tasks_bench.cpp uneven_tasks_bench.cpp fork_join_bench.cpp)
 target_link_libraries(tsched_bench PRIVATE tsched::tsched benchmark::benchmark tsched_warnings)

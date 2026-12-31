@@ -39,18 +39,40 @@ inline bool skip_after_failure(benchmark::State& state) {
     return run_failed;
 }
 
+// About 1 us on the reference machine.
+inline constexpr int kRoundsPerMicrosecond = 850;
+
+// The same integer work as W1's task, for a chosen number of rounds. Each round
+// needs the one before it, so it can't be vectorised or skipped. Never inlined,
+// so the plain loops and the pool run the same machine code.
+[[gnu::noinline]] inline std::uint64_t spin_work(std::uint64_t index, int rounds) {
+    std::uint64_t x = index + 1;
+    for (int round = 0; round < rounds; ++round) {
+        x *= 0x9E3779B97F4A7C15u;
+        x ^= x >> 29;
+    }
+    return x;
+}
+
 // Tells the main thread when the last task of a batch has finished its work.
 // Every task calls done() as its last step. All but the last only decrement a
 // shared atomic; the last one also takes the mutex and wakes the main thread.
 //
 // Not a std::latch, because its wait() has no time limit: a task the pool lost
 // would hang the benchmark instead of failing it.
+//
+// Once wait_until() returns true, the main thread sees everything every task
+// wrote before its done(). Each decrement is a release, and since each is a
+// read-modify-write, the last one, which is also an acquire, synchronizes with
+// all of them. The last task then passes that on to the main thread through
+// mutex_.
 class Countdown {
 public:
     // Only between batches, when no task can still call done().
     void reset(std::size_t count) {
         remaining_.store(count, std::memory_order_relaxed);
         finished_ = false;
+        error_ = nullptr;
     }
 
     void done() {
@@ -61,17 +83,47 @@ public:
         }
     }
 
-    // False if the deadline passed first.
+    // Instead of done(), by a task that failed in a way that leaves the batch
+    // unable to finish. Wakes the main thread at once rather than at its deadline.
+    void give_up(std::exception_ptr error) {
+        std::lock_guard lock{mutex_};
+        error_ = std::move(error);
+        finished_cv_.notify_one();
+    }
+
+    // False if the deadline passed or a task gave up first.
     bool wait_until(std::chrono::steady_clock::time_point deadline) {
         std::unique_lock lock{mutex_};
-        return finished_cv_.wait_until(lock, deadline, [this] { return finished_; });
+        finished_cv_.wait_until(lock, deadline, [this] { return finished_ || error_ != nullptr; });
+        return finished_;
+    }
+
+    // Why a batch did not finish. Safe while its tasks are still running.
+    std::string unfinished_reason() {
+        std::exception_ptr error;
+        {
+            std::lock_guard lock{mutex_};
+            error = error_;
+        }
+        const std::string left = std::to_string(remaining_.load(std::memory_order_relaxed)) + " tasks not done";
+        if (error == nullptr) {
+            return "batch did not finish in time: " + left;
+        }
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::exception& exception) {
+            return "a task gave up: " + std::string{exception.what()} + "; " + left;
+        } catch (...) {
+            return "a task gave up: not a std::exception; " + left;
+        }
     }
 
 private:
     alignas(64) std::atomic<std::size_t> remaining_{0};
     alignas(64) std::mutex mutex_;
     std::condition_variable finished_cv_;
-    bool finished_ = false;  // guarded by mutex_
+    bool finished_ = false;     // guarded by mutex_
+    std::exception_ptr error_;  // guarded by mutex_
 };
 
 // Everything a batch's tasks can reach, plus their futures. Tasks may point into
@@ -136,6 +188,17 @@ inline BatchCheck check_batch(Batch& batch, bool finished, std::chrono::steady_c
         check.problem = "wrong total: got " + std::to_string(total) + ", expected " + std::to_string(expected_total);
     }
     return check;
+}
+
+// Settings W2 and W3 share; W1 sets the same ones itself. Fixed counts, so every
+// run does the same work. Process CPU time covers every thread.
+inline void common_settings(benchmark::Benchmark* bench, int batches_per_repetition) {
+    bench->Iterations(batches_per_repetition)
+        ->Repetitions(10)
+        ->DisplayAggregatesOnly()
+        ->MeasureProcessCPUTime()
+        ->UseRealTime()
+        ->Unit(benchmark::kMillisecond);
 }
 
 // For a batch whose tasks are not all done. Its pool's stop(), and so its destructor, may
